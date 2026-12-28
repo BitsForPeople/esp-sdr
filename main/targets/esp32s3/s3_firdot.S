@@ -1,11 +1,6 @@
 /*
  * ESP32-S3 PIE kernels for the IQS decimating FIR (split I / Q arrays).
  *
- * void s3_unpack_iq10_split(const uint32_t *src, int16_t *di, int16_t *dq, unsigned groups8);
- *   src: ring words (I bits 0..9, Q bits 10..19), any 4-byte alignment; reads up
- *        to 16 bytes past the last word. di, dq: 16-byte aligned. Writes
- *        I << 6 and Q << 6 as int16, 8 samples per group.
- *
  * void s3_fir_split(const fir_job_t *job);
  *   job: +0 xi, +4 xq (16-byte aligned window starts), +8 h (16-byte aligned,
  *        taps in window order), +12 groups (taps / 8), +16 nout, +20 step
@@ -13,53 +8,6 @@
  *        +28 oi, +32 oq (int16 outputs, any alignment).
  *   For each output: oi[k] = (sum h[j] * xi[k*step/2 + j]) >> shift, same for Q.
  */
-    .section .iram1.s3_firdot, "ax"
-    .align  4
-    .global s3_unpack_iq10_split
-    .type   s3_unpack_iq10_split, @function
-s3_unpack_iq10_split:
-    entry   a1, 32
-    movi    a6, 1023
-    slli    a6, a6, 6               /* 0x0000ffc0 */
-    slli    a7, a6, 16              /* 0xffc00000 */
-    ee.movi.32.q q6, a6, 0
-    ee.movi.32.q q6, a6, 1
-    ee.movi.32.q q6, a6, 2
-    ee.movi.32.q q6, a6, 3
-    ee.movi.32.q q7, a7, 0
-    ee.movi.32.q q7, a7, 1
-    ee.movi.32.q q7, a7, 2
-    ee.movi.32.q q7, a7, 3
-    ee.ld.128.usar.ip q0, a2, 16
-    loopnez a5, .Lsplit_end
-    /* words 0..3 -> q3 = {I0,Q0,..,I3,Q3} << 6 */
-    ee.ld.128.usar.ip q1, a2, 16
-    ee.src.q    q2, q0, q1
-    ssai    6
-    ee.vsl.32   q3, q2
-    ssai    12
-    ee.vsl.32   q4, q2
-    ee.andq     q3, q3, q6
-    ee.andq     q4, q4, q7
-    ee.orq      q3, q3, q4
-    /* words 4..7 -> q5 */
-    ee.ld.128.usar.ip q0, a2, 16
-    ee.src.q    q2, q1, q0
-    ssai    6
-    ee.vsl.32   q5, q2
-    ssai    12
-    ee.vsl.32   q4, q2
-    ee.andq     q5, q5, q6
-    ee.andq     q4, q4, q7
-    ee.orq      q5, q5, q4
-    /* even lanes (I) -> q3, odd lanes (Q) -> q5 */
-    ee.vunzip.16 q3, q5
-    ee.vst.128.ip q3, a3, 16
-    ee.vst.128.ip q5, a4, 16
-.Lsplit_end:
-    retw.n
-    .size   s3_unpack_iq10_split, . - s3_unpack_iq10_split
-
     .align  4
     .global s3_fir_split
     .type   s3_fir_split, @function

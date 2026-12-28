@@ -321,11 +321,88 @@ typedef struct __attribute__((packed)) {
 } spec_header_t;
 _Static_assert(sizeof(spec_header_t) == 28, "SPEC header layout");
 
-static int16_t window_q15[RING_SPEC_NFFT_MAX];
+static int16_t window_q15[RING_SPEC_NFFT_MAX] __attribute__((aligned(16))); // Alignment (only) needed for S3 PIE.
 #if CONFIG_IDF_TARGET_ESP32S3
-/* Window with each coefficient twice (I and Q lanes) for the PIE unpack. */
-static int16_t win2[2 * RING_SPEC_NFFT_MAX] __attribute__((aligned(16)));
-void s3_unpack_iq10_win(const uint32_t *src, int16_t *dst, const int16_t *win2, unsigned groups8);
+
+
+// ~66% faster than original (512 elements in 1173 vs. 1945 cycles (-40%))
+/*
+ * src     ring words (I bits 0..9, Q bits 10..19, signed), any 4-byte alignment
+ * dst     16-byte aligned, receives {I<<6, Q<<6} * w >> 15 interleaved
+ * win_q15 16-byte aligned window of Q15 coefficients
+ * groups8 number of 8-sample groups (samples / 8), >= 1
+ *
+ * Per 32-bit word: ((w << 6) & 0x0000ffc0) | ((w << 12) & 0xffc00000) puts
+ * I<<6 into the low and Q<<6 into the high int16 lane; ee.vmul.s16 with
+ * SAR = 15 then gives floor(I*w/512), bit-identical to the C reference
+ * (I * w) >> 9. Unaligned source via ee.ld.128.usar.ip + ee.src.q; the
+ * loads read up to 16 bytes past the last word (stays inside the bank).
+ */
+// ~66% faster than original (512 elements in 1173 vs. 1945 cycles (-40%))
+IRAM_ATTR static void s3_unpack_iq10_win(const uint32_t* src, int16_t* dst, const int16_t* win_q15, const uint32_t groups8) {
+    static const unsigned ELEMS_PER_VEC = 16/sizeof(uint32_t);
+
+    const uint16_t IQ_MASK = (uint16_t)-64; // == (uint16_t)(1023 << 6)
+    
+    __asm__ (
+        "EE.LD.128.USAR.IP q0, %[src], 16" "\n" // (q1:q0) <- unaligned input
+        "EE.VLD.128.IP q1, %[src], 16" "\n"
+
+        "EE.VLDBC.16 q7, %[mask]" "\n" // q7[n] <- IQ_MASK
+
+        "LOOPNEZ %[groups8], .Lend_%=" "\n"
+
+            "SSAI 6" "\n"
+
+            "EE.SRC.Q.QUP q2, q0, q1" "\n" // q2 <- aligned input
+
+            "EE.VLD.128.IP q1, %[src], 16" "\n" // q1 <- next unaligned input
+
+            "EE.VSL.32 q2, q2" "\n" // q2' := q2 << 6; left-align lower 10 bits into even half-words
+            "EE.VSL.32 q3, q2" "\n" // q3 := q2' << 6 = (q2<<12); left-align upper 10 bits into odd half-words
+
+
+            "EE.SRC.Q.QUP q4, q0, q1" "\n" // q4 <- aligned input
+
+            "EE.VSL.32 q4, q4" "\n" // q4' := q4 << 6; left-align lower 10 bits into even half-words
+            "EE.VSL.32 q5, q4" "\n" // q5 := q4' << 6 = (q4<<12); left-align upper 10 bits into odd half-words
+
+
+            // 8x Q now in odd half-words of (q5:q3), 8x I in even half-words of (q4:q2)
+
+            "EE.VUNZIP.16 q2, q4" "\n" // q2 <- even half-words (8x I)
+            "EE.VUNZIP.16 q3, q5" "\n" // q5 <- odd half-words (8x Q)
+
+            "EE.ANDQ q3, q5, q7" "\n" // q3[n] <- q5[n] & MASK; cut off unwanted lower bits in the odd half-words
+
+            "EE.VZIP.16 q2, q3" "\n" // (q3:q2) <- 8x ((int16_t)Q:(int16_t)I) (I in even, Q in odd half-words)
+
+
+            "EE.VLDHBC.16.INCP q4, q5, %[win]" "\n" // (q5:q4) <- 8x int16 (doubled) from win
+
+            "SSAI 15" "\n"
+
+            "EE.VMUL.S16.LD.INCP q1, %[src], q2, q2, q4" "\n" // q1 <- next unaligned input
+            "EE.VMUL.S16 q3, q3, q5" "\n"
+
+            "EE.VST.128.IP q2, %[dst], 16" "\n"
+            "EE.VST.128.IP q3, %[dst], 16" "\n"
+
+        ".Lend_%=:" "\n"
+        :
+            "=m" (*(int16_t(*)[groups8*2*ELEMS_PER_VEC])dst),
+            [dst] "+r" (dst),
+            [src] "+r" (src),
+            [win] "+r" (win_q15)
+        :
+            [groups8] "r" (groups8),
+            [mask] "r" (&IQ_MASK),
+            "m" (IQ_MASK),
+            "m" (*(const uint32_t(*)[groups8*2*ELEMS_PER_VEC])src),
+            "m" (*(const int16_t(*)[groups8 * ELEMS_PER_VEC])win_q15)
+    );
+}
+
 #endif
 static int16_t fft_buf[2 * RING_SPEC_NFFT_MAX] __attribute__((aligned(16)));
 /* Indexed by FFT output slot (bit-reversed order); emit maps slot -> bin.
@@ -374,9 +451,7 @@ static void spec_setup(unsigned n) {
     while ((1u << log2n) < n) log2n++;
     for (unsigned i = 0; i < n; i++) {
         window_q15[i] = (int16_t)lrintf(32767.0f * 0.5f * (1.0f - cosf(2.0f * (float)M_PI * i / n)));
-#if CONFIG_IDF_TARGET_ESP32S3
-        win2[2 * i] = win2[2 * i + 1] = window_q15[i];
-#endif
+
         unsigned r = 0;
         for (unsigned bit = 0; bit < log2n; bit++) r |= ((i >> bit) & 1u) << (log2n - 1 - bit);
         bin_of[i] = (uint16_t)r;
@@ -406,8 +481,8 @@ IRAM_ATTR static void spec_unpack(const uint32_t *p, unsigned at, unsigned from,
 #if CONFIG_IDF_TARGET_ESP32S3
     unsigned first = (at + from) & RING_MASK, count = to - from;
     if (!(from & 7u) && !(count & 7u) && count && first + count + 4 <= RING_PAIRS) {
-        /* PIE path (~3 cycles/sample instead of ~17); bit-identical output */
-        s3_unpack_iq10_win(p + first, fft_buf + 2 * from, win2 + 2 * from, count / 8u);
+		/* PIE path (~2 cycles/sample instead of ~17); bit-identical output */
+		s3_unpack_iq10_win(p + first, fft_buf + 2 * from, window_q15 + from, count / 8u);
         return;
     }
 #endif
@@ -724,7 +799,73 @@ typedef struct {
     uint32_t groups, nout, step, shift;
     int16_t *oi, *oq;
 } fir_job_t;
-void s3_unpack_iq10_split(const uint32_t *src, int16_t *di, int16_t *dq, unsigned groups8);
+
+
+/*
+ *   src: ring words (I bits 0..9, Q bits 10..19), any alignment; reads up
+ *        to 16 bytes past the last word. di, dq: 16-byte aligned. Writes
+ *        I << 6 and Q << 6 as int16, 8 samples per group.
+ */
+// ~76% faster than orignal (512 elements in 853 vs. 1502 cycles (-43%))
+IRAM_ATTR static void s3_unpack_iq10_split(const uint32_t* src, int16_t* di, int16_t* dq, const uint32_t groups8) {
+    static const unsigned ELEMS_PER_VEC = 16/sizeof(uint32_t);
+
+    const uint16_t IQ_MASK = (uint16_t)-64; // == (uint16_t)(1023 << 6)
+
+    __asm__ (
+        "EE.LD.128.USAR.IP q0, %[src], 16" "\n" // (q1:q0) <- unaligned input
+        "EE.VLD.128.IP q1, %[src], 16" "\n"
+
+        "EE.VLDBC.16 q7, %[mask]" "\n" // q7[n] <- IQ_MASK
+
+        "SSAI 6" "\n"
+
+        "LOOPNEZ %[groups8], .Lend_%=" "\n"
+        
+            "EE.SRC.Q.QUP q2, q0, q1" "\n" // q2 <- aligned input
+
+            "EE.VLD.128.IP q1, %[src], 16" "\n" // q1 <- next unaligned input
+
+            "EE.VSL.32 q2, q2" "\n" // q2' := q2 << 6; left-align lower 10 bits into even half-words
+            "EE.VSL.32 q3, q2" "\n" // q3 := q2' << 6 = (q2<<12); left-align upper 10 bits into odd half-words
+
+
+            "EE.SRC.Q.QUP q4, q0, q1" "\n" // q4 <- aligned input
+
+            "EE.VLD.128.IP q1, %[src], 16" "\n" // q1 <- next unaligned input
+
+            "EE.VSL.32 q4, q4" "\n" // q4' := q4 << 6; left-align lower 10 bits into even half-words
+            "EE.VSL.32 q5, q4" "\n" // q5 := q4' << 6 = (q4<<12); left-align upper 10 bits into odd half-words
+
+
+            // 8x Q now in odd half-words of (q5:q3), 8x I in even half-words of (q4:q2)
+
+            "EE.VUNZIP.16 q2, q4" "\n" // q2 <- even half-words (8x I)
+            "EE.VUNZIP.16 q3, q5" "\n" // q5 <- odd half-words (8x Q)
+
+            "EE.VST.128.IP q2, %[di], 16" "\n"
+
+            "EE.ANDQ q5, q5, q7" "\n" // q5[n] <- q5[n] & IQ_MASK; cut off unwanted lower bits in the odd half-words
+
+            "EE.VST.128.IP q5, %[dq], 16" "\n"
+
+        ".Lend_%=:" "\n"
+        :
+            "=m" (*(int16_t(*)[groups8*2*ELEMS_PER_VEC])di),
+            "=m" (*(int16_t(*)[groups8*2*ELEMS_PER_VEC])dq),
+            [di] "+r" (di),
+            [dq] "+r" (dq),
+            [src] "+r" (src)
+        :
+            [groups8] "r" (groups8),
+            [mask] "r" (&IQ_MASK),
+            "m" (IQ_MASK),
+            "m" (*(const uint32_t(*)[groups8*2*ELEMS_PER_VEC])src)
+    );
+}
+
+
+
 void s3_fir_split(const fir_job_t *job);
 void s3_fir8_l32(const fir_job_t *job);
 void s3_rot_fs4(int16_t *wi, int16_t *wq, unsigned groups8, const int16_t *masks);
@@ -732,7 +873,9 @@ void s3_rot_fs4(int16_t *wi, int16_t *wq, unsigned groups8, const int16_t *masks
  * the wanted band keeps its 0 Hz leakage and 1/f noise out of the output. */
 static bool fir_rot;
 static const int16_t fir_rot_masks[24] __attribute__((aligned(16))) = {
-    1, 0, -1, 0, 1, 0, -1, 0, 0, -1, 0, 1, 0, -1, 0, 1, 0, 1, 0, -1, 0, 1, 0, -1};
+    1, 0, -1, 0, 1, 0, -1, 0,
+	0, -1, 0, 1, 0, -1, 0, 1,
+	0, 1, 0, -1, 0, 1, 0, -1};
 #define FIR_CHUNK 512u
 typedef struct {
     uint32_t D, L, n, cap, shift; /* decimation, taps, samples in wi/wq, capacity, accx shift */
@@ -1230,7 +1373,7 @@ IRAM_ATTR static void unpack_seg(int16_t *dst, const uint32_t *p, unsigned at, u
         unsigned count = to - from < available ? to - from : available;
         unsigned bulk = count & ~7u;
         if (bulk) {
-            s3_unpack_iq10_win(p + first, dst + 2 * from, win2 + 2 * from, bulk / 8);
+			s3_unpack_iq10_win(p + first, dst + 2 * from, window_q15 + from, bulk / 8);
             from += bulk;
         } else {
             unsigned end = from + 8 < to ? from + 8 : to;
